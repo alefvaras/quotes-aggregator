@@ -1,0 +1,133 @@
+# QuoteIssued Event — Integration Interface Design
+# Compatible with: Azure Service Bus / Azure Event Hub / MuleSoft Anypoint
+# Schema format: JSON Schema Draft-07
+
+$schema: "http://json-schema.org/draft-07/schema#"
+$id: "https://schemas.quotes.com/events/QuoteIssued/1.0.0"
+title: "QuoteIssued"
+description: |
+  Domain event emitted when a new insurance quote is issued.
+  Published to: Kafka topic `quote-issued-events` (partitioned by documentId)
+  Retention: 7 days
+  Compaction: disabled
+
+type: object
+required:
+  - schemaVersion
+  - eventId
+  - eventType
+  - occurredAt
+  - quoteId
+  - documentId
+  - provider
+  - amount
+  - currency
+  - coverageType
+  - status
+
+properties:
+  schemaVersion:
+    type: string
+    const: "1.0"
+    description: Schema version for consumer compatibility checks
+
+  eventId:
+    type: string
+    format: uuid
+    description: Globally unique event ID for deduplication
+
+  eventType:
+    type: string
+    const: "QuoteIssued"
+    description: Event type discriminator
+
+  occurredAt:
+    type: string
+    format: date-time
+    description: ISO-8601 timestamp when the event occurred (UTC)
+
+  quoteId:
+    type: string
+    format: uuid
+    description: Internal quote identifier
+
+  documentId:
+    type: string
+    maxLength: 50
+    description: Document linked to this quote (also used as Kafka partition key)
+
+  provider:
+    type: string
+    maxLength: 100
+    description: Insurance provider that issued the quote
+
+  amount:
+    type: number
+    multipleOf: 0.01
+    minimum: 0.01
+    description: Quoted premium amount
+
+  currency:
+    type: string
+    pattern: "^[A-Z]{3}$"
+    description: ISO 4217 currency code
+
+  coverageType:
+    type: string
+    maxLength: 50
+    description: Coverage type (BASIC, STANDARD, FULL, PREMIUM)
+
+  status:
+    type: string
+    enum: [PENDING, ISSUED, REJECTED, EXPIRED]
+    description: Final status of the quote
+
+additionalProperties: false
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Example event payload
+# ═══════════════════════════════════════════════════════════════════════════════
+# {
+#   "schemaVersion": "1.0",
+#   "eventId": "550e8400-e29b-41d4-a716-446655440000",
+#   "eventType": "QuoteIssued",
+#   "occurredAt": "2024-03-15T10:30:00Z",
+#   "quoteId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+#   "documentId": "DOC-ABC123",
+#   "provider": "Acme Insurance",
+#   "amount": 1250.00,
+#   "currency": "USD",
+#   "coverageType": "FULL",
+#   "status": "ISSUED"
+# }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# RELIABILITY CONFIGURATION
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Kafka Producer (quotes-aggregator service):
+#   acks = all                          → wait for all ISR replicas
+#   enable.idempotence = true           → exactly-once delivery guarantee
+#   retries = 3                         → retry transient failures
+#   max.in.flight.requests.per.conn = 1 → preserve ordering
+#
+# Azure Service Bus (alternative):
+#   entity type: topic                  → fan-out to multiple subscriptions
+#   message lock duration: 5 minutes    → time to process before visible again
+#   max delivery count: 10              → move to DLQ after 10 failures
+#   duplicate detection window: 24h     → deduplicate by eventId (MessageId)
+#   lock auto-renewal: enabled
+#   dead-letter queue: enabled          → poison message handling
+#
+# MuleSoft Anypoint (alternative):
+#   connector: anypoint-mq / kafka      → choose based on org platform
+#   acknowledgement mode: AUTO          → only ack after successful processing
+#   max redelivery count: 5             → send to error queue after 5 failures
+#   redelivery delay: 1000ms            → exponential backoff
+#   object store for dedup: true        → deduplicate by eventId
+#
+# Consumer guidelines:
+#   - Always check schemaVersion before processing
+#   - Implement idempotent consumers (eventId as dedup key)
+#   - Use at-least-once delivery; tolerate duplicate events
+#   - Validate against JSON schema before business logic

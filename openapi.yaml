@@ -1,0 +1,286 @@
+openapi: 3.0.3
+info:
+  title: Quotes Aggregator API
+  description: |
+    REST API for creating and managing insurance quotes.
+    
+    ## Idempotency
+    All POST requests must include an `Idempotency-Key` header (UUID recommended).
+    If a request with the same key is received again, the original response is returned
+    with HTTP 200 (vs 201 for new quotes). Keys expire after 24 hours.
+    
+    ## Security
+    All endpoints require a JWT Bearer token in the Authorization header.
+    Tokens are issued by the internal IAM service.
+    
+    ## Rate Limiting
+    Default: 100 requests/second per client. Exceeding returns HTTP 429.
+  version: 1.0.0
+  contact:
+    name: Engineering Team
+    email: eng@quotes.com
+  license:
+    name: Private
+
+servers:
+  - url: https://api.quotes.com/api/v1
+    description: Production
+  - url: https://api-staging.quotes.com/api/v1
+    description: Staging
+  - url: http://localhost:8080/api/v1
+    description: Local development
+
+tags:
+  - name: quotes
+    description: Quote management operations
+
+security:
+  - bearerAuth: []
+
+paths:
+  /quotes:
+    post:
+      tags: [quotes]
+      operationId: createQuote
+      summary: Create a new insurance quote
+      description: |
+        Creates a new insurance quote for a given document ID.
+        
+        **Idempotency**: Include `Idempotency-Key` header to prevent duplicate submissions.
+        If a quote with the same key already exists, it is returned with HTTP 200.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuoteRequest'
+            example:
+              documentId: "DOC-ABC123"
+              provider: "Acme Insurance"
+              amount: 1250.00
+              currency: "USD"
+              coverageType: "FULL"
+      responses:
+        '201':
+          description: Quote created successfully
+          headers:
+            Location:
+              description: URL of the created quote
+              schema:
+                type: string
+                format: uri
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuoteResponse'
+        '200':
+          description: Idempotent response — quote already exists with this key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuoteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /quotes/{id}:
+    get:
+      tags: [quotes]
+      operationId: getQuote
+      summary: Get quote by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Quote found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuoteResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /quotes/batch:
+    post:
+      tags: [quotes]
+      operationId: getLastQuotesForDocuments
+      summary: Get last quote per documentId for a batch of document IDs
+      description: |
+        Returns the most recent quote for each documentId.
+        Maximum 500 IDs per request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                type: string
+              minItems: 1
+              maxItems: 500
+              example: ["DOC-001", "DOC-002", "DOC-003"]
+      responses:
+        '200':
+          description: Last quotes per document
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/QuoteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT token issued by internal IAM service
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Unique key to ensure idempotent processing. UUID v4 recommended.
+        Same key within 24h returns the original response without side effects.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+        example: "550e8400-e29b-41d4-a716-446655440000"
+
+  schemas:
+    QuoteRequest:
+      type: object
+      required: [documentId, provider, amount, currency, coverageType]
+      properties:
+        documentId:
+          type: string
+          minLength: 1
+          maxLength: 50
+          pattern: '^[A-Za-z0-9\-_]+$'
+          description: Document identifier linked to the quote
+          example: "DOC-ABC123"
+        provider:
+          type: string
+          maxLength: 100
+          description: Insurance provider name
+          example: "Acme Insurance"
+        amount:
+          type: number
+          format: decimal
+          minimum: 0.01
+          multipleOf: 0.01
+          description: Quote amount (2 decimal places)
+          example: 1250.00
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: ISO 4217 currency code (3 uppercase letters)
+          example: "USD"
+        coverageType:
+          type: string
+          maxLength: 50
+          description: Type of insurance coverage
+          example: "FULL"
+        metadata:
+          type: string
+          description: Optional JSON metadata as string
+          nullable: true
+
+    QuoteResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique quote identifier
+        documentId:
+          type: string
+        provider:
+          type: string
+        amount:
+          type: number
+          format: decimal
+        currency:
+          type: string
+        coverageType:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, ISSUED, REJECTED, EXPIRED]
+        createdAt:
+          type: string
+          format: date-time
+        idempotent:
+          type: boolean
+          description: True if this response was returned from idempotency cache
+
+    ProblemDetail:
+      type: object
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        errors:
+          type: object
+          additionalProperties:
+            type: string
+
+  responses:
+    BadRequest:
+      description: Invalid request payload or missing required headers
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    Unauthorized:
+      description: Missing or invalid JWT token
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    TooManyRequests:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait before retrying
+    ServiceUnavailable:
+      description: Service temporarily unavailable (circuit breaker open)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'

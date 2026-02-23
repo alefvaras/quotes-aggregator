@@ -1,0 +1,226 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - 'feature/*'
+  paths:
+    exclude:
+      - '*.md'
+      - 'docs/**'
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  DOCKER_REGISTRY: $(dockerRegistryServiceConnection)
+  IMAGE_NAME: quotes-aggregator
+  IMAGE_TAG: $(Build.BuildId)
+  MAVEN_CACHE_FOLDER: $(Pipeline.Workspace)/.m2/repository
+  MAVEN_OPTS: '-Dmaven.repo.local=$(MAVEN_CACHE_FOLDER)'
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Build & Test
+  # ─────────────────────────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: '🔨 Build & Test'
+    jobs:
+      - job: BuildAndTest
+        displayName: 'Maven Build + Unit Tests'
+        steps:
+          - task: Cache@2
+            displayName: 'Cache Maven dependencies'
+            inputs:
+              key: 'maven | "$(Agent.OS)" | **/pom.xml'
+              restoreKeys: 'maven | "$(Agent.OS)"'
+              path: $(MAVEN_CACHE_FOLDER)
+
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '17'
+              jdkArchitectureOption: 'x64'
+              jdkSourceOption: 'PreInstalled'
+
+          - task: Maven@3
+            displayName: 'Build & Unit Tests'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'clean verify'
+              options: '$(MAVEN_OPTS) -Dspring.profiles.active=test'
+              publishJUnitResults: true
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              codeCoverageToolOption: 'JaCoCo'
+              codeCoverageClassFilesDirectories: 'target/classes'
+
+          - task: PublishCodeCoverageResults@1
+            displayName: 'Publish Code Coverage'
+            inputs:
+              codeCoverageTool: 'JaCoCo'
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/target/site/jacoco/jacoco.xml'
+              reportDirectory: '$(System.DefaultWorkingDirectory)/target/site/jacoco'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish JAR artifact'
+            inputs:
+              PathtoPublish: 'target'
+              ArtifactName: 'build-output'
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Container Build & Push
+  # ─────────────────────────────────────────────────────────────────────────────
+  - stage: ContainerBuild
+    displayName: '🐳 Container Build & Push'
+    dependsOn: Build
+    condition: succeeded()
+    jobs:
+      - job: DockerBuildPush
+        displayName: 'Build & Push Docker Image'
+        steps:
+          - task: DownloadBuildArtifacts@0
+            inputs:
+              artifactName: 'build-output'
+              downloadPath: '$(System.ArtifactsDirectory)'
+
+          - task: Docker@2
+            displayName: 'Login to Container Registry'
+            inputs:
+              command: 'login'
+              containerRegistry: $(DOCKER_REGISTRY)
+
+          - task: Docker@2
+            displayName: 'Build Docker image'
+            inputs:
+              command: 'build'
+              Dockerfile: 'Dockerfile'
+              buildContext: '.'
+              repository: $(IMAGE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest
+
+          - task: AquaTrivy@0
+            displayName: 'Security Scan (Trivy)'
+            inputs:
+              image: '$(IMAGE_NAME):$(IMAGE_TAG)'
+              severities: 'CRITICAL,HIGH'
+              exitCode: '1'
+            continueOnError: false
+
+          - task: Docker@2
+            displayName: 'Push Docker image'
+            inputs:
+              command: 'push'
+              repository: $(IMAGE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Integration Tests
+  # ─────────────────────────────────────────────────────────────────────────────
+  - stage: IntegrationTest
+    displayName: '🧪 Integration Tests'
+    dependsOn: ContainerBuild
+    condition: succeeded()
+    jobs:
+      - job: IntegrationTests
+        displayName: 'Run Integration Tests with Testcontainers'
+        steps:
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '17'
+              jdkArchitectureOption: 'x64'
+              jdkSourceOption: 'PreInstalled'
+
+          - task: Maven@3
+            displayName: 'Integration Tests (Testcontainers)'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'verify'
+              options: '$(MAVEN_OPTS) -Pfailsafe -DskipUnitTests=true'
+              publishJUnitResults: true
+              testResultsFiles: '**/failsafe-reports/TEST-*.xml'
+
+      - job: K6PerformanceTest
+        displayName: 'k6 Performance Smoke Test'
+        dependsOn: IntegrationTests
+        condition: succeeded()
+        steps:
+          - script: |
+              curl -s https://dl.k6.io/key.gpg | sudo apt-key add -
+              echo "deb https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+              sudo apt-get update && sudo apt-get install -y k6
+            displayName: 'Install k6'
+
+          - script: |
+              k6 run \
+                --env BASE_URL=$(STAGING_URL) \
+                --env JWT_TOKEN=$(STAGING_JWT_TOKEN) \
+                --out json=k6-results.json \
+                scripts/k6-load-test.js
+            displayName: 'Run k6 smoke test'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: 'k6-results.json'
+              ArtifactName: 'k6-results'
+            condition: always()
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Deploy to Staging
+  # ─────────────────────────────────────────────────────────────────────────────
+  - stage: DeployStaging
+    displayName: '🚀 Deploy to Staging'
+    dependsOn: IntegrationTest
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    jobs:
+      - deployment: DeployStaging
+        displayName: 'Deploy to AKS Staging'
+        environment: staging
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Apply K8s manifests (Staging)'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: $(k8sServiceConnectionStaging)
+                    namespace: quotes
+                    manifests: |
+                      k8s/configmap-secrets.yaml
+                      k8s/deployment.yaml
+                    containers: '$(IMAGE_NAME):$(IMAGE_TAG)'
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 5: Deploy to Production
+  # ─────────────────────────────────────────────────────────────────────────────
+  - stage: DeployProd
+    displayName: '🏁 Deploy to Production'
+    dependsOn: DeployStaging
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to AKS Production'
+        environment: production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Apply K8s manifests (Production)'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: $(k8sServiceConnectionProd)
+                    namespace: quotes
+                    manifests: |
+                      k8s/configmap-secrets.yaml
+                      k8s/deployment.yaml
+                    containers: '$(IMAGE_NAME):$(IMAGE_TAG)'
